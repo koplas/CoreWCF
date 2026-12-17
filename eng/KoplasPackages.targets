@@ -1,0 +1,12 @@
+<Project>
+  <!-- Nerdbank.GitVersioning normally derives the NuGet version from git history. -->
+  <Target Name="SetKoplasPackageVersion" AfterTargets="GetBuildVersion" Condition="'$(KoplasVersion)' != ''">
+    <PropertyGroup>
+      <Version>$(KoplasVersion)</Version>
+      <NuGetPackageVersion>$(KoplasVersion)</NuGetPackageVersion>
+      <PackageVersion>$(KoplasVersion)</PackageVersion>
+      <RepositoryUrl>https://github.com/koplas/CoreWCF</RepositoryUrl>
+      <PackageProjectUrl>https://github.com/koplas/CoreWCF</PackageProjectUrl>
+    </PropertyGroup>
+  </Target>
+</Project>
