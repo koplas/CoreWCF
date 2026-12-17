@@ -2,30 +2,23 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
-using System.Diagnostics.Contracts;
 using System.Threading;
 
 namespace CoreWCF.Runtime
 {
     // IOThreadTimer has several characterstics that are important for performance:
     // - Timers that expire benefit from being scheduled to run on IO threads using IOThreadScheduler.Schedule.
-    // - The timer "waiter" thread thread is only allocated if there are set timers.
-    // - The timer waiter thread itself is an IO thread, which allows it to go away if there is no need for it,
-    //   and allows it to be reused for other purposes.
-    // - After the timer count goes to zero, the timer waiter thread remains active for a bounded amount
-    //   of time to wait for additional timers to be set.
+    // - Both queues share a one-shot runtime timer. Pending deadlines do not occupy a worker thread.
     // - Timers are stored in an array-based priority queue to reduce the amount of time spent in updates, and
     //   to always provide O(1) access to the minimum timer (the first one that will expire).
     // - The standard textbook priority queue data structure is extended to allow efficient Delete in addition to 
     //   DeleteMin for efficient handling of canceled timers.
     // - Timers that are typically set, then immediately canceled (such as a retry timer, 
     //   or a flush timer), are tracked separately from more stable timers, to avoid having 
-    //   to update the waitable timer in the typical case when a timer is canceled.  Whether 
+    //   to update the runtime timer in the typical case when a timer is canceled. Whether
     //   a timer instance follows this pattern is specified when the timer is constructed.
     // - Extending a timer by a configurable time delta (maxSkew) does not involve updating the
-    //   waitable timer, or taking a lock.
-    // - Timer instances are relatively cheap.  They share "heavy" resources like the waiter thread and 
-    //   waitable timer handle.
+    //   runtime timer, or taking a lock.
     // - Setting or canceling a timer does not typically involve any allocations.
 
     internal class IOThreadTimer
@@ -88,19 +81,30 @@ namespace CoreWCF.Runtime
 
         private class TimerManager
         {
-            private const long maxTimeToWaitForMoreTimers = 1000 * TimeSpan.TicksPerMillisecond;
             private static readonly TimerManager s_value = new TimerManager();
-            private readonly Action<object> _onWaitCallback;
-            private readonly WaitableTimer[] _waitableTimers;
-            private bool _waitScheduled;
+            private readonly Timer _timer;
+            private long? _scheduledDueTime;
+            private bool _stopped;
 
             public TimerManager()
             {
-                _onWaitCallback = new Action<object>(OnWaitCallback);
                 StableTimerGroup = new TimerGroup();
                 VolatileTimerGroup = new TimerGroup();
-                _waitableTimers = new WaitableTimer[] { StableTimerGroup.WaitableTimer, VolatileTimerGroup.WaitableTimer };
+                // The shared timer must not capture the first caller's request context.
+                if (ExecutionContext.IsFlowSuppressed())
+                {
+                    _timer = CreateTimer();
+                }
+                else
+                {
+                    using (ExecutionContext.SuppressFlow())
+                    {
+                        _timer = CreateTimer();
+                    }
+                }
             }
+
+            private Timer CreateTimer() => new Timer(OnTimerElapsed, null, Timeout.Infinite, Timeout.Infinite);
 
             private object ThisLock
             {
@@ -120,8 +124,11 @@ namespace CoreWCF.Runtime
 
             internal void Kill()
             {
-                StableTimerGroup.WaitableTimer.Kill();
-                VolatileTimerGroup.WaitableTimer.Kill();
+                lock (ThisLock)
+                {
+                    _stopped = true;
+                    _timer.Dispose();
+                }
             }
 
             public void Set(IOThreadTimer timer, long dueTime)
@@ -136,27 +143,18 @@ namespace CoreWCF.Runtime
                 {
                     lock (ThisLock)
                     {
-                        TimerGroup timerGroup = timer._timerGroup;
-                        TimerQueue timerQueue = timerGroup.TimerQueue;
-
-                        if (timer._index > 0)
+                        if (_stopped)
                         {
-                            if (timerQueue.UpdateTimer(timer, dueTime))
-                            {
-                                UpdateWaitableTimer(timerGroup);
-                            }
+                            return;
                         }
-                        else
-                        {
-                            if (timerQueue.InsertTimer(timer, dueTime))
-                            {
-                                UpdateWaitableTimer(timerGroup);
 
-                                if (timerQueue.Count == 1)
-                                {
-                                    EnsureWaitScheduled();
-                                }
-                            }
+                        TimerQueue queue = timer._timerGroup.TimerQueue;
+                        bool minimumChanged = timer._index > 0
+                            ? queue.UpdateTimer(timer, dueTime)
+                            : queue.InsertTimer(timer, dueTime);
+                        if (minimumChanged)
+                        {
+                            ArmNextTimer();
                         }
                     }
                 }
@@ -168,29 +166,11 @@ namespace CoreWCF.Runtime
                 {
                     if (timer._index > 0)
                     {
-                        TimerGroup timerGroup = timer._timerGroup;
-                        TimerQueue timerQueue = timerGroup.TimerQueue;
-
-                        timerQueue.DeleteTimer(timer);
-
-                        if (timerQueue.Count > 0)
+                        bool wasMinimum = timer._index == 1;
+                        timer._timerGroup.TimerQueue.DeleteTimer(timer);
+                        if (wasMinimum && !_stopped)
                         {
-                            UpdateWaitableTimer(timerGroup);
-                        }
-                        else
-                        {
-                            TimerGroup otherTimerGroup = GetOtherTimerGroup(timerGroup);
-                            if (otherTimerGroup.TimerQueue.Count == 0)
-                            {
-                                long now = Ticks.Now;
-                                long thisGroupRemainingTime = timerGroup.WaitableTimer.DueTime - now;
-                                long otherGroupRemainingTime = otherTimerGroup.WaitableTimer.DueTime - now;
-                                if (thisGroupRemainingTime > maxTimeToWaitForMoreTimers &&
-                                    otherGroupRemainingTime > maxTimeToWaitForMoreTimers)
-                                {
-                                    timerGroup.WaitableTimer.Set(Ticks.Add(now, maxTimeToWaitForMoreTimers));
-                                }
-                            }
+                            ArmNextTimer();
                         }
 
                         return true;
@@ -202,62 +182,53 @@ namespace CoreWCF.Runtime
                 }
             }
 
-            private void EnsureWaitScheduled()
+            private void OnTimerElapsed(object state)
             {
-                if (!_waitScheduled)
-                {
-                    ScheduleWait();
-                }
-            }
-
-            private TimerGroup GetOtherTimerGroup(TimerGroup timerGroup)
-            {
-                if (ReferenceEquals(timerGroup, VolatileTimerGroup))
-                {
-                    return StableTimerGroup;
-                }
-                else
-                {
-                    return VolatileTimerGroup;
-                }
-            }
-
-            private void OnWaitCallback(object state)
-            {
-                WaitableTimer.WaitAny(_waitableTimers);
-                long now = Ticks.Now;
                 lock (ThisLock)
                 {
-                    _waitScheduled = false;
-                    ScheduleElapsedTimers(now);
-                    ReactivateWaitableTimers();
-                    ScheduleWaitIfAnyTimersLeft();
+                    // Change and Dispose cannot retract an already queued callback.
+                    if (_stopped || !_scheduledDueTime.HasValue)
+                    {
+                        return;
+                    }
+
+                    long now = Ticks.Now;
+                    if (now >= _scheduledDueTime.Value)
+                    {
+                        ScheduleElapsedTimers(now);
+                    }
+
+                    _scheduledDueTime = null;
+                    ArmNextTimer();
                 }
             }
 
-            private void ReactivateWaitableTimers()
+            // Called under ThisLock. Recheck absolute deadlines after early wakes or long delays.
+            private void ArmNextTimer()
             {
-                ReactivateWaitableTimer(StableTimerGroup);
-                ReactivateWaitableTimer(VolatileTimerGroup);
-            }
+                TimerQueue stable = StableTimerGroup.TimerQueue;
+                TimerQueue volatileQueue = VolatileTimerGroup.TimerQueue;
+                if (stable.Count == 0 && volatileQueue.Count == 0)
+                {
+                    if (_scheduledDueTime.HasValue)
+                    {
+                        _timer.Change(Timeout.Infinite, Timeout.Infinite);
+                        _scheduledDueTime = null;
+                    }
+                    return;
+                }
 
-            private void ReactivateWaitableTimer(TimerGroup timerGroup)
-            {
-                TimerQueue timerQueue = timerGroup.TimerQueue;
-
-                if (timerGroup.WaitableTimer.dead)
+                long dueTime = Math.Min(stable.Count == 0 ? long.MaxValue : stable.MinTimer._dueTime,
+                    volatileQueue.Count == 0 ? long.MaxValue : volatileQueue.MinTimer._dueTime);
+                if (_scheduledDueTime == dueTime)
                 {
                     return;
                 }
 
-                if (timerQueue.Count > 0)
-                {
-                    timerGroup.WaitableTimer.Set(timerQueue.MinTimer._dueTime);
-                }
-                else
-                {
-                    timerGroup.WaitableTimer.Set(long.MaxValue);
-                }
+                long now = Ticks.Now;
+                long delay = dueTime <= now ? 0 : 1 + (dueTime - now - 1) / TimeSpan.TicksPerMillisecond;
+                _timer.Change((int)Math.Min(delay, int.MaxValue), Timeout.Infinite);
+                _scheduledDueTime = dueTime;
             }
 
             private void ScheduleElapsedTimers(long now)
@@ -285,53 +256,16 @@ namespace CoreWCF.Runtime
                 }
             }
 
-            private void ScheduleWait()
-            {
-                ActionItem.Schedule(_onWaitCallback, null);
-                _waitScheduled = true;
-            }
-
-            private void ScheduleWaitIfAnyTimersLeft()
-            {
-                if (StableTimerGroup.WaitableTimer.dead &&
-                    VolatileTimerGroup.WaitableTimer.dead)
-                {
-                    return;
-                }
-
-                if (StableTimerGroup.TimerQueue.Count > 0 ||
-                    VolatileTimerGroup.TimerQueue.Count > 0)
-                {
-                    ScheduleWait();
-                }
-            }
-
-            private void UpdateWaitableTimer(TimerGroup timerGroup)
-            {
-                WaitableTimer waitableTimer = timerGroup.WaitableTimer;
-                IOThreadTimer minTimer = timerGroup.TimerQueue.MinTimer;
-                long timeDiff = waitableTimer.DueTime - minTimer._dueTime;
-                if (timeDiff < 0)
-                {
-                    timeDiff = -timeDiff;
-                }
-                if (timeDiff > minTimer._maxSkew)
-                {
-                    waitableTimer.Set(minTimer._dueTime);
-                }
-            }
         }
 
         private class TimerGroup
         {
             public TimerGroup()
             {
-                WaitableTimer = new WaitableTimer();
                 TimerQueue = new TimerQueue();
             }
 
             public TimerQueue TimerQueue { get; private set; }
-            public WaitableTimer WaitableTimer { get; private set; }
         }
 
         private class TimerQueue
@@ -550,66 +484,5 @@ namespace CoreWCF.Runtime
             }
         }
 
-        public class WaitableTimer : EventWaitHandle
-        {
-            public bool dead;
-
-            public WaitableTimer() : base(false, EventResetMode.AutoReset)
-            {
-            }
-
-            public long DueTime { get; private set; }
-
-            public void Set(long dueTime)
-            {
-                if (dueTime < DueTime)
-                {
-                    DueTime = dueTime;
-                    Set(); // We might be waiting on a later time so nudge it to reworkout the time
-                }
-                else
-                {
-                    DueTime = dueTime;
-                }
-            }
-
-            public void Kill()
-            {
-                dead = true;
-                Set();
-            }
-
-            public static int WaitAny(WaitableTimer[] waitableTimers)
-            {
-                do
-                {
-                    long earliestDueTime = waitableTimers[0].DueTime;
-                    for (int i = 1; i < waitableTimers.Length; i++)
-                    {
-                        if (waitableTimers[i].dead)
-                        {
-                            return 0;
-                        }
-
-                        if (waitableTimers[i].DueTime < earliestDueTime)
-                        {
-                            earliestDueTime = waitableTimers[i].DueTime;
-                        }
-
-                        waitableTimers[i].Reset();
-                    }
-
-                    long waitDurationInMillis = (earliestDueTime - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond;
-                    if (waitDurationInMillis < 0) // Already passed the due time
-                    {
-                        return 0;
-                    }
-
-                    Contract.Assert(waitDurationInMillis < int.MaxValue, "Waiting for longer than is possible");
-                    WaitAny(waitableTimers, (int)waitDurationInMillis);
-                    // Always loop around and check wait time again as values might have changed.
-                } while (true);
-            }
-        }
     }
 }
