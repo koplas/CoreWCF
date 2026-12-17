@@ -18,8 +18,8 @@ dotnet nuget add source https://nuget.pkg.github.com/koplas/index.json `
 In the consuming project pin both packages:
 
 ```xml
-<PackageReference Include="CoreWCF.Primitives" Version="[1.9.2.1-timerfix.1]" />
-<PackageReference Include="CoreWCF.Http" Version="[1.9.2.1-timerfix.1]" />
+<PackageReference Include="CoreWCF.Primitives" Version="[1.9.2.1-timerfix.2]" />
+<PackageReference Include="CoreWCF.Http" Version="[1.9.2.1-timerfix.2]" />
 ```
 
 Run `dotnet restore`. If a repository clears inherited sources, add the named
@@ -32,10 +32,10 @@ dotnet test src/CoreWCF.Primitives/tests/CoreWCF.Primitives.Tests.csproj -c Rele
 foreach ($name in 'Primitives', 'Http') {
   dotnet pack "src/CoreWCF.$name/src/CoreWCF.$name.csproj" -c Release --no-build `
     "-p:CustomAfterMicrosoftCommonTargets=$PWD/eng/KoplasPackages.targets" `
-    -p:KoplasVersion=1.9.2.1-timerfix.1 -o bin/packages
+    -p:KoplasVersion=1.9.2.1-timerfix.2 -o bin/packages
 }
 ```
 
-The `koplas-v1.9.2.1-timerfix.1` tag triggers the GitHub Packages workflow.
+The `koplas-v1.9.2.1-timerfix.2` tag triggers the GitHub Packages workflow.
 Use a new suffix for subsequent builds. The first commit on the patch branch
 contains the runtime fix and regression tests separately from fork packaging.

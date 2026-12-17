@@ -39,8 +39,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
+          $version = $env:GITHUB_REF_NAME.Substring('koplas-v'.Length)
           foreach ($name in 'Primitives', 'Http') {
-            dotnet nuget push "bin/packages/CoreWCF.$name.*.nupkg" `
+            dotnet nuget push "bin/packages/CoreWCF.$name.$version.nupkg" `
               --source https://nuget.pkg.github.com/koplas/index.json `
               --api-key $env:GH_TOKEN --no-symbols --skip-duplicate
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
